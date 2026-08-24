@@ -1,7 +1,7 @@
-# Jomok Sticker Bot
+# Gugugaga Sticker Bot
 
 ## Description
-Jomok Sticker Bot is a WhatsApp bot that allows users to create stickers from images, videos, and GIFs effortlessly.
+Gugugaga Sticker Bot is a WhatsApp bot that allows users to create stickers from images, videos, and GIFs effortlessly.
 
 ## Key Features
 - Create stickers from images, videos, and GIFs.
