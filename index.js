@@ -283,7 +283,7 @@ const client = new Client({
 });
 
 const config = {
-  name: "GugugagaStickerBot",
+  name: "",
   author: "gipang manis cap matahari komposisi gula beras minyak perasa tepung jagung",
   prefix: ".",
   timezone: "Asia/Jakarta",
