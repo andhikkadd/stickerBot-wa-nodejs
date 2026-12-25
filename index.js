@@ -97,7 +97,10 @@ function cacheViewOnceMessage(msg) {
 
   const unwrapped = unwrapMessage(msg.message);
   const meta = extractMediaMeta(unwrapped);
-  if (!meta?.node?.directPath && !meta?.node?.url) return;
+  if (!meta?.node?.directPath && !meta?.node?.url) {
+    console.log(`[${nowTime()}] [.v Cache] Pesan 1x lihat masuk (${id}) tapi tanpa directPath/url.`.yellow);
+    return;
+  }
 
   viewOnceCache.set(id, {
     key: msg.key,
@@ -109,6 +112,7 @@ function cacheViewOnceMessage(msg) {
     const oldestKey = viewOnceCache.keys().next().value;
     viewOnceCache.delete(oldestKey);
   }
+  console.log(`[${nowTime()}] [.v Cache] Pesan 1x lihat tersimpan (${id}).`.cyan);
 }
 
 function findFfmpegExecutable() {
@@ -134,11 +138,17 @@ const ffmpegPath = findFfmpegExecutable();
 async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
   try {
     const img = await loadImage(imageBuffer);
-    const width = img.width;
-    const height = img.height;
+    // Upscale small images to at least 512px on the longest side before drawing text
+    // so meme text is always rendered at crisp high resolution.
+    const maxDim = Math.max(img.width, img.height);
+    const scale = maxDim < 512 ? 512 / maxDim : 1;
+    const width = Math.round(img.width * scale);
+    const height = Math.round(img.height * scale);
 
     const canvas = createCanvas(width, height);
     const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
     ctx.drawImage(img, 0, 0, width, height);
 
     const renderText = (text, isTop) => {
@@ -211,25 +221,34 @@ async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
 async function convertToWebpSticker(imageBuffer, ffmpegExe) {
   const tmpIn = nodePath.join(os.tmpdir(), `wa_in_${Date.now()}_${Math.random().toString(36).slice(2)}.png`);
   const tmpOut = nodePath.join(os.tmpdir(), `wa_out_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
-  try {
-    await fsPromises.writeFile(tmpIn, imageBuffer);
-    await new Promise((resolve, reject) => {
+  const vfFilter =
+    "format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000";
+
+  const runFfmpeg = (extraArgs) =>
+    new Promise((resolve, reject) => {
       execFile(
         ffmpegExe,
-        [
-          "-y",
-          "-i", tmpIn,
-          "-vf", "format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000",
-          "-vcodec", "libwebp",
-          "-quality", "95",
-          "-preset", "picture",
-          tmpOut,
-        ],
+        ["-y", "-i", tmpIn, "-vf", vfFilter, "-vcodec", "libwebp", ...extraArgs, tmpOut],
         { timeout: 20000 },
         (err) => (err ? reject(err) : resolve())
       );
     });
-    return await fsPromises.readFile(tmpOut);
+
+  try {
+    await fsPromises.writeFile(tmpIn, imageBuffer);
+
+    // Try lossless WebP first for razor-sharp text/QR/meme edges
+    await runFfmpeg(["-lossless", "1", "-compression_level", "6"]);
+    let webpBuf = await fsPromises.readFile(tmpOut);
+
+    // If lossless exceeds WhatsApp's comfortable static sticker size (~450 KB),
+    // fall back to high-quality lossy WebP.
+    if (webpBuf.length > 450 * 1024) {
+      await runFfmpeg(["-lossless", "0", "-quality", "92", "-compression_level", "6", "-preset", "picture"]);
+      webpBuf = await fsPromises.readFile(tmpOut);
+    }
+
+    return webpBuf;
   } catch (err) {
     console.error("[convertToWebpSticker] FFmpeg error:", err.message);
     return null;
@@ -256,6 +275,8 @@ async function convertVideoToWebpSticker(videoBuffer, ffmpegExe) {
           "-i", tmpIn,
           "-vf", "fps=15,format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000",
           "-vcodec", "libwebp",
+          "-quality", "80",
+          "-compression_level", "4",
           "-preset", "default",
           "-loop", "0",
           "-vsync", "0",
@@ -282,7 +303,9 @@ async function convertVideoToWebpSticker(videoBuffer, ffmpegExe) {
 function unwrapMessage(msg) {
   let current = msg;
   for (let i = 0; i < 6 && current && typeof current === "object"; i++) {
-    if (current.ephemeralMessage?.message) {
+    if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
+    } else if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
     } else if (current.viewOnceMessage?.message) {
       current = current.viewOnceMessage.message;
@@ -346,10 +369,11 @@ function extractMediaMeta(rawMsg) {
 
 function isViewOnceContent(rawMsg) {
   if (!rawMsg || typeof rawMsg !== "object") return false;
+  const inner = rawMsg.deviceSentMessage?.message || rawMsg;
   if (
-    rawMsg.viewOnceMessage ||
-    rawMsg.viewOnceMessageV2 ||
-    rawMsg.viewOnceMessageV2Extension
+    inner.viewOnceMessage ||
+    inner.viewOnceMessageV2 ||
+    inner.viewOnceMessageV2Extension
   ) {
     return true;
   }
@@ -629,6 +653,11 @@ async function startBot(existingSessionId = null) {
 
             console.log(`[${nowTime()}] [.v] Memproses pesan 1x lihat...`.cyan);
             const cachedVo = contextInfo?.stanzaId ? viewOnceCache.get(contextInfo.stanzaId) : null;
+            if (!cachedVo) {
+              console.log(
+                `[${nowTime()}] [.v] Tidak ada di cache (pesan 1x lihat ini kemungkinan masuk sebelum bot dinyalakan).`.yellow
+              );
+            }
             const unwrappedQuoted = cachedVo ? cachedVo.message : unwrapMessage(quotedRaw);
             const mediaMeta = cachedVo ? cachedVo.meta : extractMediaMeta(unwrappedQuoted);
 
