@@ -89,6 +89,30 @@ const SESSIONS_ROOT = nodePath.join(__dirname, "sessions");
 const logger = P({ level: "silent" });
 const viewOnceCache = new Map();
 const MAX_VIEW_ONCE_CACHE = 300;
+let currentCacheFile = null;
+
+function loadViewOnceCache(sessionDir) {
+  currentCacheFile = nodePath.join(sessionDir, "viewonce_cache.json");
+  viewOnceCache.clear();
+  if (!fs.existsSync(currentCacheFile)) return;
+  try {
+    const raw = fs.readFileSync(currentCacheFile, "utf8");
+    const entries = JSON.parse(raw);
+    if (Array.isArray(entries)) {
+      for (const [k, v] of entries) {
+        viewOnceCache.set(k, v);
+      }
+    }
+  } catch {}
+}
+
+function saveViewOnceCache() {
+  if (!currentCacheFile) return;
+  try {
+    const entries = Array.from(viewOnceCache.entries());
+    fs.writeFileSync(currentCacheFile, JSON.stringify(entries), "utf8");
+  } catch {}
+}
 
 function cacheViewOnceMessage(msg) {
   const id = msg?.key?.id;
@@ -112,6 +136,7 @@ function cacheViewOnceMessage(msg) {
     const oldestKey = viewOnceCache.keys().next().value;
     viewOnceCache.delete(oldestKey);
   }
+  saveViewOnceCache();
   console.log(`[${nowTime()}] [.v Cache] Pesan 1x lihat tersimpan (${id}).`.cyan);
 }
 
@@ -222,7 +247,7 @@ async function convertToWebpSticker(imageBuffer, ffmpegExe) {
   const tmpIn = nodePath.join(os.tmpdir(), `wa_in_${Date.now()}_${Math.random().toString(36).slice(2)}.png`);
   const tmpOut = nodePath.join(os.tmpdir(), `wa_out_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
   const vfFilter =
-    "format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000";
+    "format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,unsharp=3:3:0.4,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000";
 
   const runFfmpeg = (extraArgs) =>
     new Promise((resolve, reject) => {
@@ -244,7 +269,7 @@ async function convertToWebpSticker(imageBuffer, ffmpegExe) {
     // If lossless exceeds WhatsApp's comfortable static sticker size (~450 KB),
     // fall back to high-quality lossy WebP.
     if (webpBuf.length > 450 * 1024) {
-      await runFfmpeg(["-lossless", "0", "-quality", "92", "-compression_level", "6", "-preset", "picture"]);
+      await runFfmpeg(["-lossless", "0", "-quality", "95", "-compression_level", "6", "-preset", "picture"]);
       webpBuf = await fsPromises.readFile(tmpOut);
     }
 
@@ -515,6 +540,7 @@ async function startBot(existingSessionId = null) {
     if (!fs.existsSync(sessionDir)) {
       fs.mkdirSync(sessionDir, { recursive: true });
     }
+    loadViewOnceCache(sessionDir);
 
     if (activeSock) {
       try {
@@ -608,7 +634,13 @@ async function startBot(existingSessionId = null) {
         // Cache incoming view-once messages before ownerOnly/append filtering
         // because WhatsApp strips url/directPath when a view-once message is quoted/replied.
         for (const msg of messages) {
-          if (msg?.message) cacheViewOnceMessage(msg);
+          if (msg?.message) {
+            cacheViewOnceMessage(msg);
+          } else if (msg?.messageStubType) {
+            console.log(
+              `[${nowTime()}] [Debug] Pesan masuk tanpa payload (stubType=${msg.messageStubType}, id=${msg.key?.id})`.gray
+            );
+          }
         }
 
         if (upsert?.type === "append") return;
@@ -655,7 +687,7 @@ async function startBot(existingSessionId = null) {
             const cachedVo = contextInfo?.stanzaId ? viewOnceCache.get(contextInfo.stanzaId) : null;
             if (!cachedVo) {
               console.log(
-                `[${nowTime()}] [.v] Tidak ada di cache (pesan 1x lihat ini kemungkinan masuk sebelum bot dinyalakan).`.yellow
+                `[${nowTime()}] [.v] Tidak ada di cache (stanzaId=${contextInfo?.stanzaId}, cacheSize=${viewOnceCache.size}, quotedKeys=${Object.keys(quotedRaw || {}).join(",")}).`.yellow
               );
             }
             const unwrappedQuoted = cachedVo ? cachedVo.message : unwrapMessage(quotedRaw);
