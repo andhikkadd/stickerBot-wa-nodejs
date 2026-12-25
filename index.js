@@ -634,12 +634,12 @@ async function startBot(existingSessionId = null) {
         // Cache incoming view-once messages before ownerOnly/append filtering
         // because WhatsApp strips url/directPath when a view-once message is quoted/replied.
         for (const msg of messages) {
+          if (!msg?.key?.fromMe) {
+            const keys = msg?.message ? Object.keys(msg.message).join(",") : `NO_MSG(stub=${msg?.messageStubType})`;
+            console.log(`[${nowTime()}] [MSG IN] upsert=${upsert?.type} id=${msg?.key?.id} keys=${keys}`.gray);
+          }
           if (msg?.message) {
             cacheViewOnceMessage(msg);
-          } else if (msg?.messageStubType) {
-            console.log(
-              `[${nowTime()}] [Debug] Pesan masuk tanpa payload (stubType=${msg.messageStubType}, id=${msg.key?.id})`.gray
-            );
           }
         }
 
