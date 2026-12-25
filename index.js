@@ -1,25 +1,136 @@
-const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
-const qrcode = require("qrcode-terminal");
-const moment = require("moment-timezone");
-const colors = require("colors");
-const fs = require("fs");
-const { createCanvas, loadImage } = require("@napi-rs/canvas");
+import fs from "fs";
+import fsPromises from "fs/promises";
+import os from "os";
+import nodePath from "path";
+import readline from "readline";
+import { execFile } from "child_process";
+import { fileURLToPath } from "url";
 
-// Helper function to upscale/resize image to 512x512 for crisp WhatsApp sticker quality
-async function prepareImageForSticker(imageBuffer) {
-  try {
-    const image = await Jimp.read(imageBuffer);
-    const STICKER_SIZE = 512;
-    // Resize to fit within 512x512 maintaining aspect ratio, then pad to square
-    image.contain({ w: STICKER_SIZE, h: STICKER_SIZE });
-    return await image.getBuffer("image/png");
-  } catch (err) {
-    console.error("Error preparing sticker image:", err);
-    return imageBuffer;
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  downloadMediaMessage,
+  Browsers,
+} from "baileys";
+import { Boom } from "@hapi/boom";
+import P from "pino";
+import qrcode from "qrcode-terminal";
+import moment from "moment-timezone";
+import "colors";
+import ffmpegStatic from "ffmpeg-static";
+import { createCanvas, loadImage } from "@napi-rs/canvas";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = nodePath.dirname(__filename);
+
+// Filter noisy libsignal session logs
+const originalInfo = console.info;
+console.info = function (...args) {
+  if (
+    typeof args[0] === "string" &&
+    (args[0].includes("Closing session") ||
+      args[0].includes("Opening session") ||
+      args[0].includes("Removing old closed session") ||
+      args[0].includes("Migrating session"))
+  ) {
+    return;
+  }
+  originalInfo.apply(console, args);
+};
+
+const originalWarn = console.warn;
+console.warn = function (...args) {
+  if (
+    typeof args[0] === "string" &&
+    (args[0].includes("Session already") ||
+      args[0].includes("Closing open session") ||
+      args[0].includes("Decrypted message with closed session"))
+  ) {
+    return;
+  }
+  originalWarn.apply(console, args);
+};
+
+const originalError = console.error;
+console.error = function (...args) {
+  const isLibsignalSpam = args.some((arg) => {
+    if (!arg) return false;
+    const str = typeof arg === "string" ? arg : arg?.stack || arg?.message || String(arg);
+    return (
+      str.includes("Bad MAC") ||
+      str.includes("Failed to decrypt message") ||
+      str.includes("Session error") ||
+      str.includes("verifyMAC") ||
+      str.includes("No matching sessions found")
+    );
+  });
+  if (isLibsignalSpam) return;
+  originalError.apply(console, args);
+};
+
+process.on("uncaughtException", (err) => {
+  console.error("[Anti-Crash] Uncaught Exception:", err?.message || err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Anti-Crash] Unhandled Rejection:", reason?.message || reason);
+});
+
+const config = {
+  name: "StickerBot",
+  prefix: ".",
+  timezone: "Asia/Jakarta",
+  groups: true,
+  ownerOnly: true,
+};
+
+const SESSIONS_ROOT = nodePath.join(__dirname, "sessions");
+const logger = P({ level: "silent" });
+const viewOnceCache = new Map();
+const MAX_VIEW_ONCE_CACHE = 300;
+
+function cacheViewOnceMessage(msg) {
+  const id = msg?.key?.id;
+  if (!id || !msg?.message) return;
+  if (!isViewOnceContent(msg.message)) return;
+
+  const unwrapped = unwrapMessage(msg.message);
+  const meta = extractMediaMeta(unwrapped);
+  if (!meta?.node?.directPath && !meta?.node?.url) return;
+
+  viewOnceCache.set(id, {
+    key: msg.key,
+    message: unwrapped,
+    meta,
+  });
+
+  if (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
+    const oldestKey = viewOnceCache.keys().next().value;
+    viewOnceCache.delete(oldestKey);
   }
 }
 
-// Helper function to render meme text overlay on an image buffer using Canvas
+function findFfmpegExecutable() {
+  if (ffmpegStatic && fs.existsSync(ffmpegStatic)) {
+    return ffmpegStatic;
+  }
+  const possiblePaths = [
+    "/usr/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "C:\\ffmpeg\\bin\\ffmpeg.exe",
+  ];
+  for (const p of possiblePaths) {
+    if (fs.existsSync(p)) return p;
+  }
+  return "ffmpeg";
+}
+
+const ffmpegPath = findFfmpegExecutable();
+
+/**
+ * Render meme text overlay on an image buffer using Canvas.
+ */
 async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
   try {
     const img = await loadImage(imageBuffer);
@@ -33,7 +144,6 @@ async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
     const renderText = (text, isTop) => {
       if (!text) return;
 
-      // Dynamic font size proportional to canvas width (no small artificial cap)
       let fontSize = Math.floor(width / 6.5);
       if (text.length > 12) fontSize = Math.floor(width / 9);
       if (text.length > 25) fontSize = Math.floor(width / 12);
@@ -49,7 +159,6 @@ async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
       ctx.lineJoin = "round";
       ctx.miterLimit = 2;
 
-      // Word wrapping
       const words = text.split(" ");
       const lines = [];
       let currentLine = "";
@@ -96,90 +205,12 @@ async function addTextToImage(imageBuffer, topText = "", bottomText = "") {
   }
 }
 
-const https = require("https");
-const crypto = require("crypto");
-
 /**
- * Download and decrypt WhatsApp media directly from CDN using Node.js crypto.
- * Does NOT use pupPage.evaluate at all — fully bypasses all WA Web internal APIs.
- *
- * WhatsApp media encryption: HKDF-SHA256 → AES-256-CBC
- * Ref: https://github.com/WhiskeySockets/Baileys
- */
-async function downloadMediaDirect(message) {
-  if (!message.hasMedia) return undefined;
-
-  const d = message._data || {};
-  const { directPath, mediaKey: mediaKeyB64, mimetype } = d;
-
-  if (!directPath || !mediaKeyB64) {
-    console.error("[downloadMediaDirect] Missing directPath or mediaKey in _data");
-    return undefined;
-  }
-
-  try {
-    // 1. Determine media type info string for HKDF
-    let mediaType = "Image";
-    if (mimetype?.startsWith("video/")) mediaType = "Video";
-    else if (mimetype?.startsWith("audio/")) mediaType = "Audio";
-
-    // 2. HKDF-SHA256: derive 112 bytes from mediaKey
-    const mediaKey = Buffer.from(mediaKeyB64, "base64");
-    const salt = Buffer.alloc(32, 0);
-    const info = Buffer.from(`WhatsApp ${mediaType} Keys`);
-    const expandedKey = Buffer.from(
-      crypto.hkdfSync("sha256", mediaKey, salt, info, 112)
-    );
-
-    const iv = expandedKey.slice(0, 16);
-    const cipherKey = expandedKey.slice(16, 48);
-
-    // 3. Download encrypted file from WhatsApp CDN
-    const cdnUrl = `https://mmg.whatsapp.net${directPath}`;
-    const encData = await new Promise((resolve, reject) => {
-      const req = https.get(cdnUrl, { timeout: 15000 }, (res) => {
-        if (res.statusCode !== 200) {
-          reject(new Error(`CDN HTTP ${res.statusCode}`));
-          return;
-        }
-        const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => resolve(Buffer.concat(chunks)));
-        res.on("error", reject);
-      });
-      req.on("error", reject);
-      req.on("timeout", () => { req.destroy(); reject(new Error("CDN timeout")); });
-    });
-
-    // 4. AES-256-CBC decrypt (remove last 10 bytes MAC first)
-    const encDataNoMac = encData.slice(0, -10);
-    const decipher = crypto.createDecipheriv("aes-256-cbc", cipherKey, iv);
-    decipher.setAutoPadding(true);
-    const decrypted = Buffer.concat([decipher.update(encDataNoMac), decipher.final()]);
-
-    // 5. Return as MessageMedia
-    const base64 = decrypted.toString("base64");
-    const ext = mimetype === "image/jpeg" ? "jpg" : mimetype?.split("/")[1] ?? "bin";
-    return new MessageMedia(mimetype ?? "image/jpeg", base64, `media.${ext}`);
-  } catch (err) {
-    console.error("[downloadMediaDirect] Error:", err.message);
-    return undefined;
-  }
-}
-
-const { execFile } = require("child_process");
-const os = require("os");
-const nodePath = require("path");
-const fsPromises = require("fs").promises;
-
-/**
- * Convert any image buffer to a high-quality 512x512 WebP using FFmpeg.
- * Sending WebP directly makes whatsapp-web.js skip its broken WAWebImageUtils
- * conversion, giving us full control over quality.
+ * Convert an image buffer to a 512x512 WebP sticker buffer using FFmpeg.
  */
 async function convertToWebpSticker(imageBuffer, ffmpegExe) {
-  const tmpIn = nodePath.join(os.tmpdir(), `wa_in_${Date.now()}.jpg`);
-  const tmpOut = nodePath.join(os.tmpdir(), `wa_out_${Date.now()}.webp`);
+  const tmpIn = nodePath.join(os.tmpdir(), `wa_in_${Date.now()}_${Math.random().toString(36).slice(2)}.png`);
+  const tmpOut = nodePath.join(os.tmpdir(), `wa_out_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
   try {
     await fsPromises.writeFile(tmpIn, imageBuffer);
     await new Promise((resolve, reject) => {
@@ -198,200 +229,564 @@ async function convertToWebpSticker(imageBuffer, ffmpegExe) {
         (err) => (err ? reject(err) : resolve())
       );
     });
-    const webpBuf = await fsPromises.readFile(tmpOut);
-    return new MessageMedia("image/webp", webpBuf.toString("base64"), "sticker.webp");
+    return await fsPromises.readFile(tmpOut);
   } catch (err) {
     console.error("[convertToWebpSticker] FFmpeg error:", err.message);
     return null;
   } finally {
-    fsPromises.unlink(tmpIn).catch(() => { });
-    fsPromises.unlink(tmpOut).catch(() => { });
+    fsPromises.unlink(tmpIn).catch(() => {});
+    fsPromises.unlink(tmpOut).catch(() => {});
   }
 }
 
-
-const findChromiumExecutable = () => {
-  const possiblePaths = [
-    // Windows paths
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-    process.env.LOCALAPPDATA ? `${process.env.LOCALAPPDATA}\\Google\\Chrome\\Application\\chrome.exe` : undefined,
-    // Linux paths
-    "/usr/bin/chromium-browser",
-    "/usr/bin/chromium",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/google-chrome",
-    "/snap/bin/chromium",
-  ];
-
-  for (const path of possiblePaths) {
-    if (path && fs.existsSync(path)) {
-      return path;
-    }
-  }
-
-  return undefined;
-};
-
-// Find available FFmpeg executable
-const findFfmpegExecutable = () => {
+/**
+ * Convert short video / GIF buffer to an animated 512x512 WebP sticker buffer using FFmpeg.
+ */
+async function convertVideoToWebpSticker(videoBuffer, ffmpegExe) {
+  const tmpIn = nodePath.join(os.tmpdir(), `wa_in_vid_${Date.now()}_${Math.random().toString(36).slice(2)}.mp4`);
+  const tmpOut = nodePath.join(os.tmpdir(), `wa_out_vid_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
   try {
-    const ffmpegStatic = require("ffmpeg-static");
-    if (ffmpegStatic && fs.existsSync(ffmpegStatic)) {
-      return ffmpegStatic;
-    }
-  } catch (e) { }
+    await fsPromises.writeFile(tmpIn, videoBuffer);
+    await new Promise((resolve, reject) => {
+      execFile(
+        ffmpegExe,
+        [
+          "-y",
+          "-t", "6",
+          "-i", tmpIn,
+          "-vf", "fps=15,format=rgba,scale=w=512:h=512:force_original_aspect_ratio=decrease:flags=lanczos,pad=512:512:(512-iw)/2:(512-ih)/2:color=0x00000000",
+          "-vcodec", "libwebp",
+          "-preset", "default",
+          "-loop", "0",
+          "-vsync", "0",
+          "-fs", "950k",
+          tmpOut,
+        ],
+        { timeout: 35000 },
+        (err) => (err ? reject(err) : resolve())
+      );
+    });
+    return await fsPromises.readFile(tmpOut);
+  } catch (err) {
+    console.error("[convertVideoToWebpSticker] FFmpeg error:", err.message);
+    return null;
+  } finally {
+    fsPromises.unlink(tmpIn).catch(() => {});
+    fsPromises.unlink(tmpOut).catch(() => {});
+  }
+}
 
-  const possiblePaths = [
-    // Windows paths
-    "C:\\ffmpeg\\bin\\ffmpeg.exe",
-    // Linux paths
-    "/usr/bin/ffmpeg",
-    "/usr/local/bin/ffmpeg",
-  ];
-
-  for (const path of possiblePaths) {
-    if (path && fs.existsSync(path)) {
-      return path;
+/**
+ * Unwrap nested Baileys message wrappers (ephemeral, viewOnce, documentWithCaption, etc.).
+ */
+function unwrapMessage(msg) {
+  let current = msg;
+  for (let i = 0; i < 6 && current && typeof current === "object"; i++) {
+    if (current.ephemeralMessage?.message) {
+      current = current.ephemeralMessage.message;
+    } else if (current.viewOnceMessage?.message) {
+      current = current.viewOnceMessage.message;
+    } else if (current.viewOnceMessageV2?.message) {
+      current = current.viewOnceMessageV2.message;
+    } else if (current.viewOnceMessageV2Extension?.message) {
+      current = current.viewOnceMessageV2Extension.message;
+    } else if (current.documentWithCaptionMessage?.message) {
+      current = current.documentWithCaptionMessage.message;
+    } else {
+      break;
     }
   }
+  return current;
+}
 
-  return "ffmpeg";
-};
+function getMessageText(rawMsg) {
+  const m = unwrapMessage(rawMsg);
+  if (!m) return "";
+  return (
+    m.conversation ||
+    m.extendedTextMessage?.text ||
+    m.imageMessage?.caption ||
+    m.videoMessage?.caption ||
+    m.documentMessage?.caption ||
+    ""
+  );
+}
 
-const chromiumPath = findChromiumExecutable();
-const ffmpegPath = findFfmpegExecutable();
+function getContextInfo(rawMsg) {
+  const m = unwrapMessage(rawMsg);
+  if (!m) return null;
+  return (
+    m.extendedTextMessage?.contextInfo ||
+    m.imageMessage?.contextInfo ||
+    m.videoMessage?.contextInfo ||
+    m.stickerMessage?.contextInfo ||
+    m.audioMessage?.contextInfo ||
+    m.documentMessage?.contextInfo ||
+    null
+  );
+}
 
-const puppeteerArgs = ["--no-sandbox", "--disable-setuid-sandbox"];
-
-const puppeteerConfig = chromiumPath
-  ? {
-    executablePath: chromiumPath,
-    args: puppeteerArgs,
+function extractMediaMeta(rawMsg) {
+  const m = unwrapMessage(rawMsg);
+  if (!m) return null;
+  if (m.imageMessage) {
+    return { kind: "image", mimetype: m.imageMessage.mimetype || "image/jpeg", caption: m.imageMessage.caption || "", node: m.imageMessage };
   }
-  : { args: puppeteerArgs };
+  if (m.videoMessage) {
+    return { kind: "video", mimetype: m.videoMessage.mimetype || "video/mp4", caption: m.videoMessage.caption || "", gifPlayback: Boolean(m.videoMessage.gifPlayback), node: m.videoMessage };
+  }
+  if (m.audioMessage) {
+    return { kind: "audio", mimetype: m.audioMessage.mimetype || "audio/ogg; codecs=opus", ptt: Boolean(m.audioMessage.ptt), caption: "", node: m.audioMessage };
+  }
+  if (m.stickerMessage) {
+    return { kind: "sticker", mimetype: m.stickerMessage.mimetype || "image/webp", caption: "", node: m.stickerMessage };
+  }
+  return null;
+}
 
-const client = new Client({
-  restartOnAuthFail: true,
-  ffmpegPath: ffmpegPath,
-  authStrategy: new LocalAuth({ clientId: "client" }),
-  puppeteer: puppeteerConfig,
-  webVersionCache: {
-    type: "remote",
-    remotePath: "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.3000.1045840685.html",
-  },
-});
-
-const config = {
-  name: "",
-  author: "gipang manis cap matahari komposisi gula beras minyak perasa tepung jagung",
-  prefix: ".",
-  timezone: "Asia/Jakarta",
-  groups: true,
-};
-
-client.on("qr", (qr) => {
-  console.log(
-    `[${moment().tz(config.timezone).format("HH:mm:ss")}] Scan the QR below : `
+function isViewOnceContent(rawMsg) {
+  if (!rawMsg || typeof rawMsg !== "object") return false;
+  if (
+    rawMsg.viewOnceMessage ||
+    rawMsg.viewOnceMessageV2 ||
+    rawMsg.viewOnceMessageV2Extension
+  ) {
+    return true;
+  }
+  const m = unwrapMessage(rawMsg);
+  return Boolean(
+    m?.imageMessage?.viewOnce ||
+    m?.videoMessage?.viewOnce ||
+    m?.audioMessage?.viewOnce
   );
-  qrcode.generate(qr, { small: true });
-});
+}
 
-client.on("ready", async () => {
-  console.clear();
+function askQuestion(promptText) {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  return new Promise((resolve) => {
+    rl.question(promptText, (ans) => {
+      rl.close();
+      resolve(ans.trim());
+    });
+  });
+}
 
-  console.log(
-    `[${moment().tz(config.timezone).format("HH:mm:ss")}] ${config.name
-      } is Already!`.green
-  );
-});
-
-client.on("message_create", async (message) => {
+function listSavedSessions() {
+  if (!fs.existsSync(SESSIONS_ROOT)) return [];
   try {
-    const chatId = message.id.remote || (message.fromMe ? message.to : message.from);
-    const isGroups = chatId.endsWith("@g.us");
+    return fs
+      .readdirSync(SESSIONS_ROOT, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name);
+  } catch {
+    return [];
+  }
+}
 
-    if ((isGroups && config.groups) || !isGroups) {
-      const messageText = message.body || message._data?.caption || "";
-      const isStickerCommand = messageText.startsWith(`${config.prefix}sticker`);
-      const isMemeCommand = messageText.startsWith(`${config.prefix}smeme`);
+async function selectSessionId() {
+  const argSession = process.argv[2];
+  if (argSession && !argSession.startsWith("-")) {
+    return argSession;
+  }
 
-      if (isStickerCommand || isMemeCommand) {
-        let media = null;
+  if (!process.stdin.isTTY) {
+    const existing = listSavedSessions();
+    return existing[0] || "client";
+  }
 
-        // Case 1: message itself has media (sent as caption)
-        if (message.hasMedia) {
-          media = await downloadMediaDirect(message);
-        }
-        // Case 2: .sticker sent as reply to a media message
-        else if (message.hasQuotedMsg && message._data?.quotedMsg) {
-          const quotedData = message._data.quotedMsg;
-          if (quotedData.directPath && quotedData.mediaKey) {
-            media = await downloadMediaDirect({ _data: quotedData, hasMedia: true });
-          }
-          // Fallback: if direct CDN download didn't work, try getQuotedMessage
-          if (!media || !media.data) {
-            try {
-              const quoted = await message.getQuotedMessage();
-              if (quoted && quoted.hasMedia) {
-                media = await downloadMediaDirect(quoted);
-              }
-            } catch (_) {
-              // getQuotedMessage failed
-            }
-          }
-        }
+  while (true) {
+    const savedSessions = listSavedSessions();
+    if (savedSessions.length === 0) {
+      return "client";
+    }
 
-        if (media && media.data) {
-          // Extract text overlay parameter
-          let topText = "";
-          let bottomText = "";
+    console.log("\n========================================".cyan);
+    console.log("       PILIH SESI WHATSAPP BOT          ".yellow.bold);
+    console.log("========================================".cyan);
+    savedSessions.forEach((sess, idx) => {
+      console.log(` [${idx + 1}] Sesi: ${sess.green}`);
+    });
+    console.log(` [${savedSessions.length + 1}] + Buat Sesi Baru`.blue);
+    console.log(` [${savedSessions.length + 2}] - Hapus Sesi`.red);
+    console.log("========================================".cyan);
 
-          if (isMemeCommand) {
-            const rawText = messageText.slice(`${config.prefix}smeme`.length).trim();
-            if (rawText) {
-              const parts = rawText.split("|");
-              if (parts.length >= 2) {
-                topText = parts[0].trim();
-                bottomText = parts.slice(1).join("|").trim();
-              } else {
-                topText = "";
-                bottomText = rawText;
-              }
-            }
-          } else if (isStickerCommand) {
-            const rawText = messageText.slice(`${config.prefix}sticker`.length).trim();
-            if (rawText) {
-              bottomText = rawText;
-            }
-          }
+    const answer = await askQuestion(
+      `Pilih nomor (1-${savedSessions.length + 2}) [default: 1]: `
+    );
+    if (!answer) return savedSessions[0];
 
-          // Convert to WebP ourselves using FFmpeg (high quality, 512x512).
-          // This bypasses WAWebImageUtils.toWebpSticker which is broken.
-          // Library skips its own conversion for image/webp files.
-          if (media.mimetype && media.mimetype.startsWith("image/") && !media.mimetype.includes("webp")) {
-            let imageBuf = Buffer.from(media.data, "base64");
+    const choiceIdx = parseInt(answer, 10) - 1;
+    if (!isNaN(choiceIdx) && choiceIdx >= 0 && choiceIdx < savedSessions.length) {
+      return savedSessions[choiceIdx];
+    }
 
-            // Apply text overlay first if needed (.smeme)
-            if (topText || bottomText) {
-              imageBuf = await addTextToImage(imageBuf, topText, bottomText);
-            }
+    if (choiceIdx === savedSessions.length) {
+      const rawName = await askQuestion("Masukkan nama sesi baru (misal: akun2): ");
+      let sanitized = rawName.replace(/\s+/g, "_").replace(/[^a-zA-Z0-9_-]/g, "");
+      if (!sanitized) sanitized = `session_${Date.now()}`;
+      return sanitized;
+    }
 
-            const webpMedia = await convertToWebpSticker(imageBuf, ffmpegPath);
-            if (webpMedia) media = webpMedia;
-          }
-
-          await client.sendMessage(chatId, media, {
-            sendMediaAsSticker: true,
-            stickerName: config.name,
-            stickerAuthor: config.author,
+    if (choiceIdx === savedSessions.length + 1) {
+      const delAns = await askQuestion(
+        `Masukkan nomor sesi yang ingin dihapus (1-${savedSessions.length}, atau batal): `
+      );
+      const delIdx = parseInt(delAns, 10) - 1;
+      if (!isNaN(delIdx) && delIdx >= 0 && delIdx < savedSessions.length) {
+        const targetSess = savedSessions[delIdx];
+        const confirm = await askQuestion(
+          `Yakin hapus sesi "${targetSess}"? (y/n): `
+        );
+        if (confirm.toLowerCase() === "y") {
+          fs.rmSync(nodePath.join(SESSIONS_ROOT, targetSess), {
+            recursive: true,
+            force: true,
           });
+          console.log(`[Info] Sesi "${targetSess}" berhasil dihapus.`.green);
         }
       }
+      continue;
     }
-  } catch (err) {
-    console.error("Error processing sticker:", err);
-  }
-});
 
-client.initialize();
+    return savedSessions[0];
+  }
+}
+
+let activeSock = null;
+let reconnectTimer = null;
+let isShuttingDown = false;
+let isConnecting = false;
+let reconnectAttempts = 0;
+
+function nowTime() {
+  return moment().tz(config.timezone).format("HH:mm:ss");
+}
+
+async function handleShutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  console.log(`\n[${nowTime()}] Menerima ${signal}, menutup bot dengan aman...`.yellow);
+  try {
+    activeSock?.ev?.removeAllListeners();
+    activeSock?.ws?.close();
+  } catch {}
+  process.exit(0);
+}
+
+process.on("SIGINT", () => handleShutdown("SIGINT"));
+process.on("SIGTERM", () => handleShutdown("SIGTERM"));
+process.on("SIGHUP", () => handleShutdown("SIGHUP"));
+
+async function startBot(existingSessionId = null) {
+  if (isShuttingDown || isConnecting) return;
+  isConnecting = true;
+
+  try {
+    const sessionId = existingSessionId || (await selectSessionId());
+    const sessionDir = nodePath.join(SESSIONS_ROOT, sessionId);
+    if (!fs.existsSync(sessionDir)) {
+      fs.mkdirSync(sessionDir, { recursive: true });
+    }
+
+    if (activeSock) {
+      try {
+        activeSock.ev.removeAllListeners();
+        activeSock.ws?.close();
+      } catch {}
+      activeSock = null;
+    }
+
+    console.log(`[${nowTime()}] Menggunakan Sesi ID: ${sessionId.green}`);
+    console.log(`[${nowTime()}] Menghubungkan ke WhatsApp (Baileys)...`.yellow);
+
+    const { state, saveCreds } = await useMultiFileAuthState(sessionDir);
+
+    let version;
+    try {
+      const latest = await fetchLatestBaileysVersion();
+      version = latest.version;
+    } catch (err) {
+      console.warn(`[${nowTime()}] Gagal fetch versi WA terbaru (${err.message}), pakai default.`.yellow);
+    }
+
+    const sock = makeWASocket({
+      ...(version ? { version } : {}),
+      auth: state,
+      browser: Browsers.ubuntu("Chrome"),
+      printQRInTerminal: false,
+      connectTimeoutMs: 30000,
+      defaultQueryTimeoutMs: 60000,
+      keepAliveIntervalMs: 30000,
+      retryRequestDelayMs: 2000,
+      maxMsgRetryCount: 3,
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
+      logger,
+    });
+
+    activeSock = sock;
+
+    sock.ev.on("creds.update", saveCreds);
+
+    let qrCount = 0;
+    sock.ev.on("connection.update", (update) => {
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        qrCount++;
+        console.log(
+          `\n[${nowTime()}] [Kode QR #${qrCount}] Scan QR ini lewat WhatsApp HP > Perangkat Tertaut:`.yellow
+        );
+        qrcode.generate(qr, { small: true });
+      }
+
+      if (connection === "open") {
+        reconnectAttempts = 0;
+        isConnecting = false;
+        console.log(`[${nowTime()}] ${config.name} [Sesi: ${sessionId}] is Ready!`.green);
+      }
+
+      if (connection === "close") {
+        isConnecting = false;
+        if (isShuttingDown) return;
+
+        const statusCode = new Boom(lastDisconnect?.error)?.output?.statusCode;
+        const reasonText = lastDisconnect?.error?.message || `code ${statusCode ?? "unknown"}`;
+
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.error(
+            `[${nowTime()}] Sesi di-logout dari HP (${reasonText}). Hapus sesi atau scan QR ulang.`.red
+          );
+          process.exit(1);
+        }
+
+        reconnectAttempts++;
+        const delayMs = Math.min(3000 * Math.pow(2, reconnectAttempts - 1), 30000);
+        console.warn(
+          `[${nowTime()}] Koneksi terputus (${reasonText}). Reconnect dalam ${delayMs / 1000} detik (#${reconnectAttempts})...`.yellow
+        );
+
+        if (reconnectTimer) clearTimeout(reconnectTimer);
+        reconnectTimer = setTimeout(() => {
+          startBot(sessionId);
+        }, delayMs);
+      }
+    });
+
+    sock.ev.on("messages.upsert", async (upsert) => {
+      try {
+        const messages = upsert.messages || [];
+
+        // Cache incoming view-once messages before ownerOnly/append filtering
+        // because WhatsApp strips url/directPath when a view-once message is quoted/replied.
+        for (const msg of messages) {
+          if (msg?.message) cacheViewOnceMessage(msg);
+        }
+
+        if (upsert?.type === "append") return;
+
+        for (const message of messages) {
+          if (!message?.message) continue;
+
+          const fromMe = Boolean(message.key?.fromMe);
+          if (config.ownerOnly && !fromMe) continue;
+
+          const chatId = message.key?.remoteJid;
+          if (!chatId || chatId === "status@broadcast") continue;
+
+          const isGroup = chatId.endsWith("@g.us");
+          if (isGroup && !config.groups) continue;
+
+          const messageText = getMessageText(message.message).trim();
+          if (!messageText.startsWith(config.prefix)) continue;
+
+          const isStickerCommand =
+            messageText.startsWith(`${config.prefix}sticker`) ||
+            messageText.startsWith(`${config.prefix}stiker`);
+          const isMemeCommand = messageText.startsWith(`${config.prefix}smeme`);
+          const isViewOnceCommand =
+            messageText === `${config.prefix}v` ||
+            messageText.startsWith(`${config.prefix}v `);
+
+          const contextInfo = getContextInfo(message.message);
+          const quotedRaw = contextInfo?.quotedMessage;
+
+          // 1. Anti View-Once (.v)
+          if (isViewOnceCommand) {
+            if (!quotedRaw) {
+              console.log(`[${nowTime()}] [.v] Balas (reply) ke pesan 1x lihat!`.yellow);
+              continue;
+            }
+
+            if (!isViewOnceContent(quotedRaw)) {
+              console.log(`[${nowTime()}] [.v] Pesan yang dibalas bukan pesan 1x lihat.`.yellow);
+              continue;
+            }
+
+            console.log(`[${nowTime()}] [.v] Memproses pesan 1x lihat...`.cyan);
+            const cachedVo = contextInfo?.stanzaId ? viewOnceCache.get(contextInfo.stanzaId) : null;
+            const unwrappedQuoted = cachedVo ? cachedVo.message : unwrapMessage(quotedRaw);
+            const mediaMeta = cachedVo ? cachedVo.meta : extractMediaMeta(unwrappedQuoted);
+
+            if (!mediaMeta) {
+              console.log(`[${nowTime()}] [.v] Media 1x lihat tidak ditemukan.`.red);
+              continue;
+            }
+
+            try {
+              const targetVoMsg = cachedVo
+                ? { key: cachedVo.key, message: cachedVo.message }
+                : {
+                    key: {
+                      remoteJid: chatId,
+                      id: contextInfo.stanzaId,
+                      participant: contextInfo.participant,
+                    },
+                    message: unwrappedQuoted,
+                  };
+
+              const buffer = await downloadMediaMessage(
+                targetVoMsg,
+                "buffer",
+                {},
+                {
+                  logger,
+                  reuploadRequest: sock.updateMediaMessage,
+                }
+              );
+
+              const resendCaption = mediaMeta.caption
+                ? `[Anti View-Once]\n${mediaMeta.caption}`
+                : "[Anti View-Once]";
+
+              if (mediaMeta.kind === "image") {
+                await sock.sendMessage(
+                  chatId,
+                  { image: buffer, caption: resendCaption },
+                  { quoted: message }
+                );
+              } else if (mediaMeta.kind === "video") {
+                await sock.sendMessage(
+                  chatId,
+                  { video: buffer, caption: resendCaption, gifPlayback: mediaMeta.gifPlayback },
+                  { quoted: message }
+                );
+              } else if (mediaMeta.kind === "audio") {
+                await sock.sendMessage(
+                  chatId,
+                  { audio: buffer, mimetype: mediaMeta.mimetype, ptt: mediaMeta.ptt },
+                  { quoted: message }
+                );
+              }
+
+              console.log(`[${nowTime()}] [.v] Berhasil membuka dan mengirim media 1x lihat!`.green);
+            } catch (err) {
+              console.error(`[${nowTime()}] [.v] Gagal mengunduh media 1x lihat:`, err?.message || err);
+            }
+            continue;
+          }
+
+          // 2. Sticker & Meme Sticker (.sticker / .stiker / .smeme)
+          if (isStickerCommand || isMemeCommand) {
+            let targetMsgObj = null;
+            let mediaMeta = extractMediaMeta(message.message);
+
+            if (mediaMeta) {
+              targetMsgObj = {
+                key: message.key,
+                message: unwrapMessage(message.message),
+              };
+            } else if (quotedRaw) {
+              const unwrappedQuoted = unwrapMessage(quotedRaw);
+              mediaMeta = extractMediaMeta(unwrappedQuoted);
+              if (mediaMeta) {
+                targetMsgObj = {
+                  key: {
+                    remoteJid: chatId,
+                    id: contextInfo.stanzaId,
+                    participant: contextInfo.participant,
+                  },
+                  message: unwrappedQuoted,
+                };
+              }
+            }
+
+            if (!targetMsgObj || !mediaMeta) {
+              console.log(`[${nowTime()}] [Sticker] Tidak ada gambar/video/GIF pada pesan atau reply.`.yellow);
+              continue;
+            }
+
+            let mediaBuffer;
+            try {
+              mediaBuffer = await downloadMediaMessage(
+                targetMsgObj,
+                "buffer",
+                {},
+                {
+                  logger,
+                  reuploadRequest: sock.updateMediaMessage,
+                }
+              );
+            } catch (err) {
+              console.error(`[${nowTime()}] [Sticker] Gagal mengunduh media:`, err?.message || err);
+              continue;
+            }
+
+            let topText = "";
+            let bottomText = "";
+
+            if (isMemeCommand) {
+              const rawText = messageText.slice(`${config.prefix}smeme`.length).trim();
+              if (rawText) {
+                const parts = rawText.split("|");
+                if (parts.length >= 2) {
+                  topText = parts[0].trim();
+                  bottomText = parts.slice(1).join("|").trim();
+                } else {
+                  bottomText = rawText;
+                }
+              }
+            } else if (isStickerCommand) {
+              const matchedCmd = messageText.startsWith(`${config.prefix}sticker`)
+                ? `${config.prefix}sticker`
+                : `${config.prefix}stiker`;
+              const rawText = messageText.slice(matchedCmd.length).trim();
+              if (rawText) bottomText = rawText;
+            }
+
+            let stickerBuf = null;
+            if (mediaMeta.kind === "video") {
+              stickerBuf = await convertVideoToWebpSticker(mediaBuffer, ffmpegPath);
+            } else if (mediaMeta.kind === "image") {
+              let imgBuf = mediaBuffer;
+              if (topText || bottomText) {
+                imgBuf = await addTextToImage(imgBuf, topText, bottomText);
+              }
+              stickerBuf = await convertToWebpSticker(imgBuf, ffmpegPath);
+            } else if (mediaMeta.kind === "sticker") {
+              stickerBuf = mediaBuffer;
+            }
+
+            if (!stickerBuf) {
+              console.error(`[${nowTime()}] [Sticker] Gagal konversi media ke WebP.`.red);
+              continue;
+            }
+
+            await sock.sendMessage(chatId, { sticker: stickerBuf }, { quoted: message });
+          }
+        }
+      } catch (err) {
+        console.error(`[${nowTime()}] Error memproses pesan:`, err?.message || err);
+      }
+    });
+  } catch (err) {
+    isConnecting = false;
+    console.error(`[${nowTime()}] Gagal memulai bot:`, err?.message || err);
+  }
+}
+
+startBot();

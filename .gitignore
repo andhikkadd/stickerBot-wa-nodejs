@@ -26,8 +26,7 @@ bun.lockb
 # Coverage directory used by tools like istanbul
 coverage
 *.lcov
-.wwebjs_auth
-.wwebjs_cache
+sessions/
 # nyc test coverage
 .nyc_output
 
